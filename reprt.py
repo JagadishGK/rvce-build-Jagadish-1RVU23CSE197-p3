@@ -2,7 +2,7 @@
 
 import csv
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -77,10 +77,76 @@ def load_holidays(path: Path = HOLIDAYS_FILE) -> set[tuple[str, date]]:
     return holidays
 
 
-if __name__ == "__main__":
-    shipments = load_shipments()
-    holidays = load_holidays()
-    print(f"Loaded {len(shipments)} shipments, {len(holidays)} holidays")
+# ---------------------------------------------------------------------------
+# Report logic
+# ---------------------------------------------------------------------------
+
+REPORT_TIME = datetime(2026, 12, 8, 23, 59, 59)  # end of day 8 Dec 2026
+
+
+def adjust_deadline(hub: str, promised_by: datetime, holidays: set[tuple[str, date]]) -> datetime:
+    """If promised_by falls on a holiday for this hub, push it to the next
+    non-holiday day for that hub, keeping the same time. Other hubs unaffected."""
+    deadline = promised_by
+    while (hub, deadline.date()) in holidays:
+        deadline += timedelta(days=1)
+    return deadline
+
+
+def validate(s: Shipment) -> Optional[str]:
+    """Returns a reason string if the row is bad data, else None."""
+    if s.promised_by < s.created_at:
+        return f"promised_by ({s.promised_by}) is before created_at ({s.created_at})"
+    return None
+
+
+def build_report(
+    shipments: Optional[list[Shipment]] = None,
+    holidays: Optional[set[tuple[str, date]]] = None,
+    report_time: datetime = REPORT_TIME,
+) -> tuple[list[dict], list[dict]]:
+    """Returns (rows, data_issues).
+    rows: one dict per hub {hub, due, on_time, breached, breach_pct}, highest breach_pct first.
+    data_issues: [{shipment_id, hub, reason}] for rows left out of all counts."""
+    if shipments is None:
+        shipments = load_shipments()
+    if holidays is None:
+        holidays = load_holidays()
+
+    counts: dict[str, dict] = {}
+    data_issues: list[dict] = []
+
     for s in shipments:
-        print(s)
-    print(sorted(holidays))
+        reason = validate(s)
+        if reason:
+            data_issues.append({"shipment_id": s.shipment_id, "hub": s.hub, "reason": reason})
+            continue
+
+        deadline = adjust_deadline(s.hub, s.promised_by, holidays)
+        if deadline > report_time:
+            continue  # not due yet
+
+        c = counts.setdefault(s.hub, {"hub": s.hub, "due": 0, "on_time": 0, "breached": 0})
+        c["due"] += 1
+        if s.delivered_at is not None and s.delivered_at <= deadline:
+            c["on_time"] += 1
+        else:
+            # undelivered past deadline, or delivered after deadline
+            c["breached"] += 1
+
+    rows = []
+    for c in counts.values():
+        c["breach_pct"] = round(c["breached"] / c["due"] * 100, 1) if c["due"] else 0.0
+        rows.append(c)
+    rows.sort(key=lambda r: (-r["breach_pct"], r["hub"]))
+    return rows, data_issues
+
+
+if __name__ == "__main__":
+    rows, data_issues = build_report()
+    print(f"{'hub':<10} {'due':>4} {'on_time':>8} {'breached':>9} {'breach_pct':>11}")
+    for r in rows:
+        print(f"{r['hub']:<10} {r['due']:>4} {r['on_time']:>8} {r['breached']:>9} {r['breach_pct']:>10.1f}%")
+    print("\nData issues:")
+    for d in data_issues:
+        print(f"  {d['shipment_id']} ({d['hub']}): {d['reason']}")
